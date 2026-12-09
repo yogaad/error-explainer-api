@@ -7,10 +7,14 @@ structured explanation produced by any OpenAI-compatible chat API
     LLM_BASE_URL  default https://openrouter.ai/api/v1
     LLM_API_KEY   required, otherwise /explain answers 503
     LLM_MODEL     default openrouter/free
+
+POST /patterns matches common errors against a built-in pattern library
+— fully offline and deterministic, no LLM key needed.
 """
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from typing import List, Optional
@@ -66,6 +70,15 @@ class ExplainResponse(BaseModel):
     likely_cause: str
     fix_steps: List[str]
     severity: str
+
+
+class PatternsResponse(BaseModel):
+    matched: bool
+    pattern: Optional[str] = None
+    explanation: Optional[str] = None
+    likely_cause: Optional[str] = None
+    fix_steps: List[str] = []
+    severity: Optional[str] = None
 
 
 # ---------------------------------------------------------------- LLM
@@ -140,6 +153,242 @@ def parse_json_object(content: str):
     return None
 
 
+# ---------------------------------------------------------------- offline pattern library
+# (name, regex, explanation, likely_cause, fix_steps, severity)
+# Order matters: specific patterns come before generic ones.
+ERROR_PATTERNS = [
+    (
+        "module-not-found",
+        r"ModuleNotFoundError|ImportError: No module named|Cannot find module|Module not found",
+        "The interpreter could not find a module or package that the code imports.",
+        "The package is not installed in the active environment, the import name is misspelled, or the module lives outside the module search path.",
+        [
+            "Install the package in the same environment that runs the code (e.g. pip install <package> / npm install <package>)",
+            "Check the import spelling — the distribution name and the import name often differ",
+            "Verify you are using the right virtualenv / interpreter",
+        ],
+        "medium",
+    ),
+    (
+        "file-not-found",
+        r"FileNotFoundError|No such file or directory|ENOENT",
+        "The program tried to open a file or directory that does not exist at the given path.",
+        "A wrong or relative path, a missing file, or the program is running from a different working directory than expected.",
+        [
+            "Print or log the absolute path being opened and check it exists",
+            "Anchor relative paths to the script location instead of the working directory",
+            "Create the file/directory first, or fix the path typo",
+        ],
+        "medium",
+    ),
+    (
+        "connection-refused",
+        r"ConnectionRefusedError|ECONNREFUSED|Connection refused|connection refused",
+        "The program tried to open a network connection and the other side actively refused it.",
+        "Nothing is listening on that host/port, the service is down, or a firewall is rejecting the connection.",
+        [
+            "Check the target service is actually running and listening on that port",
+            "Verify host and port (a very common typo source)",
+            "Test the connection outside the app (curl / nc) to isolate app vs network",
+        ],
+        "high",
+    ),
+    (
+        "permission-denied",
+        r"PermissionError|Permission denied|EACCES|Access is denied",
+        "The operating system refused the operation because the process lacks permission.",
+        "File/directory permissions, ownership, or the process running as a user without the needed rights.",
+        [
+            "Check ownership and permission bits on the target path (ls -l)",
+            "Run with a user that owns the resource instead of defaulting to sudo",
+            "On Windows, check the file is not locked by another process",
+        ],
+        "medium",
+    ),
+    (
+        "address-in-use",
+        r"Address already in use|EADDRINUSE|address already in use",
+        "The program tried to bind a network port that another process already holds.",
+        "A previous instance is still running, or another service uses the same port.",
+        [
+            "Find the process holding the port (lsof -i :<port> / netstat) and stop it",
+            "Or pick a different port",
+            "Make sure a dev server was not left running in another terminal",
+        ],
+        "medium",
+    ),
+    (
+        "key-error",
+        r"KeyError",
+        "Code looked up a key in a dictionary/map that does not contain that key.",
+        "The key is misspelled, the data shape differs from what the code expects, or an earlier step failed to populate the entry.",
+        [
+            "Log the dictionary's actual keys right before the lookup",
+            "Use .get(key, default) when the key is legitimately optional",
+            "Validate incoming data shape at the boundary",
+        ],
+        "medium",
+    ),
+    (
+        "index-out-of-range",
+        r"IndexError|IndexOutOfRangeException|ArrayIndexOutOfBoundsException|index out of range",
+        "Code accessed a list/array at an index that does not exist.",
+        "An off-by-one error, an empty collection, or a loop bound computed from the wrong length.",
+        [
+            "Log the collection length and the index being accessed",
+            "Guard the access with a length check",
+            "Check loop bounds, especially start/end slicing arithmetic",
+        ],
+        "medium",
+    ),
+    (
+        "null-reference",
+        r"NullPointerException|NoneType' object|Cannot read propert|Object reference not set|null reference|is not a function \(|of undefined|of null",
+        "Code tried to use a null/None/undefined value as if it were a real object.",
+        "A lookup or function returned null, an optional value was never set, or data arrived in an unexpected shape.",
+        [
+            "Find which variable is null by logging values just before the failing line",
+            "Trace where that variable was supposed to be assigned",
+            "Add an explicit null check with a meaningful error at the boundary",
+        ],
+        "high",
+    ),
+    (
+        "undefined-variable",
+        r"NameError|ReferenceError|is not defined|Undefined variable",
+        "Code used a variable or name that was never defined in scope.",
+        "A typo, a missing import/declaration, or the variable is defined in a different scope than where it is used.",
+        [
+            "Check the spelling of the name at the use site",
+            "Make sure the import or declaration exists and runs before the use",
+            "Check the variable is not trapped inside a function/block scope",
+        ],
+        "medium",
+    ),
+    (
+        "syntax-error",
+        r"SyntaxError|Syntax error|Unexpected token|Parsing error",
+        "The code itself could not be parsed — it is not valid syntax for the language.",
+        "A typo, an unbalanced bracket/quote, indentation damage from copy-paste, or syntax from a newer language version than the runtime supports.",
+        [
+            "Look at the exact line and column the parser reports — the real problem is often just before it",
+            "Check brackets, quotes and indentation around that line",
+            "Verify the runtime version supports the syntax used",
+        ],
+        "high",
+    ),
+    (
+        "timeout",
+        r"TimeoutError|ETIMEDOUT|timed out|timeout expired|deadline exceeded",
+        "An operation took longer than the allowed time and was aborted.",
+        "A slow or unreachable downstream service, an overloaded resource, or a timeout set too low for the workload.",
+        [
+            "Check whether the downstream service is healthy and reachable",
+            "Measure how long the operation actually takes before raising the timeout",
+            "Add retries with backoff for transient slowness instead of only raising limits",
+        ],
+        "high",
+    ),
+    (
+        "out-of-memory",
+        r"MemoryError|OutOfMemoryError|out of memory|JavaScript heap out of memory|OOM",
+        "The process ran out of memory and was stopped or failed an allocation.",
+        "Data larger than expected loaded at once, a leak, or an unbounded cache/buffer.",
+        [
+            "Process data in chunks/streams instead of loading everything at once",
+            "Watch memory growth over time to spot a leak",
+            "Raise the memory limit only after ruling out unbounded growth",
+        ],
+        "critical",
+    ),
+    (
+        "recursion-limit",
+        r"RecursionError|StackOverflowError|Maximum call stack size exceeded|maximum recursion depth",
+        "A function called itself (directly or in a cycle) until the call stack ran out.",
+        "A missing or unreachable base case, or two functions/events triggering each other in a loop.",
+        [
+            "Verify the recursion has a base case that is actually reached",
+            "Log the arguments at each level to see why it does not converge",
+            "Convert deep recursion to an explicit loop/stack if depth is inherent",
+        ],
+        "high",
+    ),
+    (
+        "invalid-value",
+        r"ValueError|invalid literal|InvalidArgumentException|NumberFormatException",
+        "A value had the right type but unacceptable content for the operation.",
+        "Unvalidated external input, a parsing assumption (format/locale) that does not hold, or data drift upstream.",
+        [
+            "Log the exact offending value",
+            "Validate and sanitise input at the boundary, with the bad value in the error message",
+            "Check format assumptions: whitespace, locale decimal separators, encodings",
+        ],
+        "medium",
+    ),
+    (
+        "unicode-decode",
+        r"UnicodeDecodeError|UnicodeEncodeError|invalid utf-8|character decoding failed",
+        "Bytes were decoded (or encoded) with the wrong character encoding.",
+        "The file/stream is not in the encoding the code assumes (often not UTF-8).",
+        [
+            "Detect the real encoding of the source (file/chardet) instead of assuming UTF-8",
+            "Pass the encoding explicitly when opening files",
+            "Normalise encodings at the system boundary",
+        ],
+        "medium",
+    ),
+    (
+        "division-by-zero",
+        r"ZeroDivisionError|division by zero|DivideByZeroException|ArithmeticException: / by zero",
+        "Code divided by zero.",
+        "A denominator computed from data became zero — often an empty collection's count or a missing value defaulting to 0.",
+        [
+            "Guard the division with a zero check that has a sensible fallback",
+            "Trace why the denominator is zero — it often signals missing data upstream",
+        ],
+        "medium",
+    ),
+    (
+        "type-error",
+        r"TypeError|ClassCastException|Type mismatch",
+        "An operation was applied to a value of an unexpected type.",
+        "Data arrived in a different shape than the code assumes, or an argument was passed in the wrong position/type.",
+        [
+            "Log the actual type and value at the failure point",
+            "Validate types at input boundaries",
+            "Check argument order against the function signature",
+        ],
+        "medium",
+    ),
+    (
+        "segfault",
+        r"Segmentation fault|SIGSEGV|segfault",
+        "The process crashed at the native level — a memory access violation.",
+        "A bug in a native extension/library, corrupted state, or (rarely) faulty hardware.",
+        [
+            "Identify which native library was active from the crash trace/core dump",
+            "Reproduce with a minimal input and update/binary-search extension versions",
+            "Run under a debugger (gdb) or with fault handlers enabled for a native stack trace",
+        ],
+        "critical",
+    ),
+]
+
+
+def match_error_pattern(error_text: str):
+    """Return the first matching library entry as a dict, or None."""
+    for name, regex, explanation, cause, steps, severity in ERROR_PATTERNS:
+        if re.search(regex, error_text, re.IGNORECASE):
+            return {
+                "pattern": name,
+                "explanation": explanation,
+                "likely_cause": cause,
+                "fix_steps": steps,
+                "severity": severity,
+            }
+    return None
+
+
 # ---------------------------------------------------------------- routes
 @app.get("/")
 def root():
@@ -150,6 +399,7 @@ def root():
             "GET /": "Service info",
             "GET /health": "Health check",
             "POST /explain": "Explain an error {error, language?, context?}",
+            "POST /patterns": "Match an error against the built-in offline pattern library {error} — no LLM key needed",
         },
     }
 
@@ -157,6 +407,15 @@ def root():
 @app.get("/health")
 def health():
     return {"status": "ok", "service": SERVICE}
+
+
+@app.post("/patterns")
+def patterns(payload: ExplainRequest):
+    """Offline match against the built-in pattern library. No LLM key."""
+    hit = match_error_pattern(payload.error)
+    if hit is None:
+        return PatternsResponse(matched=False)
+    return PatternsResponse(matched=True, **hit)
 
 
 @app.post("/explain")
